@@ -2,7 +2,7 @@
 DN/NZ, two-stage pipeline, register-array four-chain softmax and unified scheduling.
 BF16 input, D128, KV128-aligned. Public build uses FP32 automatic scheduling.
 The low-level PR-style cast/manual/LSE paths are retained; device revalidation is pending.
-flash_attention_fwd supports runtime lengths; build specializes the balanced-task plan."""
+Both flash_attention_fwd and build support runtime Q/KV lengths."""
 
 import json
 import math
@@ -284,15 +284,17 @@ def flash_attention_fwd(
 
     kv_step = kv_manual if manual_schedule else kv_auto
     if partition is not None:
-        if not isinstance(q_len, int) or not isinstance(kv_len, int):
-            raise ValueError("Explicit partition requires static Q/KV lengths")
         if manual_schedule:
             raise ValueError("Partitioned attention currently supports automatic scheduling only")
         if not return_lse or out_dtype != "float32":
             raise ValueError("Partitioned attention requires FP32 partials and LSE")
-        validate_plan(q_len, partition)
-        if partition["kv_blocks"] * BC != kv_len:
-            raise ValueError("Partition KV length does not match the attention input")
+        if isinstance(q_len, int) and isinstance(kv_len, int):
+            validate_plan(q_len, partition)
+            if partition["kv_blocks"] * BC != kv_len:
+                raise ValueError("Partition KV length does not match the attention input")
+        else:
+            # Derive every symbolic field here, rather than trust host metadata.
+            partition = _dynamic_plan(q_len, kv_len, partition["available_aic"])
         STREAM_CORES = partition["cores"]
         STREAM_SLOTS = partition["slots"]
         STREAM_TASKS = partition["total_tasks"]
@@ -575,6 +577,25 @@ def plan(q_len, kv_len, available_cores):
     )
 
 
+def _dynamic_plan(q_len, kv_len, available_cores):
+    """The same ownership arithmetic as plan(), expressed with runtime lengths."""
+    if type(available_cores) is not int or available_cores <= 0:
+        raise ValueError("available_cores must be a positive integer")
+    nq, nk = (q_len + 127) // 128, kv_len // 128
+    cores = T.min(available_cores, nq)
+    total = nq * nk
+    maximum_work = (total + cores - 1) // cores
+    return dict(
+        q_tiles=nq,
+        kv_blocks=nk,
+        total_tasks=total,
+        cores=cores,
+        available_aic=available_cores,
+        slots=(maximum_work + nk - 1) // nk + 1,
+        max_tasks_per_core=maximum_work,
+    )
+
+
 def validate_plan(q_len, work):
     """Reject inconsistent shape, ownership or allocation metadata before compilation."""
     if not isinstance(work, dict):
@@ -593,7 +614,7 @@ def validate_plan(q_len, work):
         raise ValueError("Partition uses more cores than are available")
 
 
-def merge_program(q_len, work, rows=64):
+def merge_program(q_len, work, rows=64, *, kv_len=None):
     """Merge the at-most-two owners of each Q tile using LSE weights.
 
     plan() limits cores to Q tiles, so each core receives at least one full
@@ -601,19 +622,18 @@ def merge_program(q_len, work, rows=64):
     contiguous core intervals. For an unsplit tile both owners coincide;
     merging that state twice with equal weights returns the original output.
     """
-    validate_plan(q_len, work)
+    if kv_len is None:
+        validate_plan(q_len, work)
+    else:
+        work = _dynamic_plan(q_len, kv_len, work["available_aic"])
     if type(rows) is not int or rows not in (16, 32, 64):
         raise ValueError("Invalid merge configuration")
     cores, slots, total, nk = [work[k] for k in ("cores", "slots", "total_tasks", "kv_blocks")]
     storage_rows = cores * slots * 128
     num_blocks = (q_len + rows - 1) // rows
 
-    @T.prim_func
-    def merge(
-        Parts: T.Buffer((storage_rows, 128), "float32"),
-        LSE: T.Buffer((storage_rows,), "float32"),
-        O: T.Buffer((q_len, 128), "float32"),
-    ):
+    @T.macro
+    def merge_body(Parts, LSE, O):
         with T.Kernel(num_blocks) as bx:
             query_tile = bx * rows // 128
             within_tile = bx * rows % 128
@@ -649,20 +669,46 @@ def merge_program(q_len, work, rows=64):
                     S.vsts(out_ub[r, 64], S.vdiv(hi, denominator, mask), mask, "NORM_B32")
             T.copy(out_ub, O[bx * rows : (bx + 1) * rows, 0:128])
 
+    if kv_len is not None:
+        # Q/K are shape carriers: neither tensor's data is read by merge.
+        # Bind both runtime symbols directly, without inferring them from Parts.
+        @T.prim_func
+        def merge_dynamic(
+            Q: T.Buffer((q_len, 128), "bfloat16"),
+            K: T.Buffer((kv_len, 128), "bfloat16"),
+            Parts: T.Buffer((storage_rows, 128), "float32"),
+            LSE: T.Buffer((storage_rows,), "float32"),
+            O: T.Buffer((q_len, 128), "float32"),
+        ):
+            merge_body(Parts, LSE, O)
+
+        return merge_dynamic
+
+    @T.prim_func
+    def merge(
+        Parts: T.Buffer((storage_rows, 128), "float32"),
+        LSE: T.Buffer((storage_rows,), "float32"),
+        O: T.Buffer((q_len, 128), "float32"),
+    ):
+        merge_body(Parts, LSE, O)
+
     return merge
 
 
 def build(q_len, kv_len, output_dir):
-    """Public entry: build a length-specialized noncausal, dropout-free MHA.
+    """Public entry: build a static or dynamic noncausal, dropout-free MHA.
 
     Inputs: BF16 tensors [q_len, 128], [kv_len, 128], [kv_len, 128] on the
     current NPU. Output: FP32 [q_len, 128]. KV must be 128-aligned; Q may have
     a tail. Compile outside timing, then reuse the returned callable.
     output_dir stores the work plan and compiler-generated C++; use a separate
-    directory per concurrent build. No dynamic cross-shape reuse is promised.
+    directory per concurrent build. Pass None for either length to compile
+    a reusable dynamic partial+merge pair; runtime KV remains 128-aligned.
     """
     import tilelang
 
+    if q_len is None or kv_len is None:
+        return _build_dynamic(q_len, kv_len, output_dir)
     actual = device_core_count()
     work = plan(q_len, kv_len, actual)
     direct = work["q_tiles"] % work["cores"] == 0 and q_len % 128 == 0
@@ -708,4 +754,60 @@ def build(q_len, kv_len, output_dir):
         run.partial, run.merge = (kernel, merge)
     run.work_plan = work
     print("[unified-plan]", json.dumps(work), flush=True)
+    return run
+
+
+def _build_dynamic(q_len, kv_len, output_dir):
+    """Compile once; runtime lengths control both ownership and merge addresses."""
+    import torch
+    import tilelang
+
+    actual = device_core_count()
+    device = torch.npu.current_device()
+    fixed_q, fixed_kv = q_len, kv_len
+    q_len = T.dynamic("q_len") if q_len is None else q_len
+    kv_len = T.dynamic("kv_len") if kv_len is None else kv_len
+    work = _dynamic_plan(q_len, kv_len, actual)
+    flags = {tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True}
+    # Caller-owned outputs avoid adapter inference of composite workspace shapes.
+    partial = tilelang.compile(
+        flash_attention_fwd(q_len, kv_len, out_dtype="float32", return_lse=True, partition=work),
+        out_idx=[],
+        pass_configs=flags,
+    )
+    merge = tilelang.compile(merge_program(q_len, work, kv_len=kv_len), out_idx=[], pass_configs=flags)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "dn_dynamic_main.cpp").write_text(partial.get_kernel_source(), encoding="utf-8")
+    (output_dir / "dn_dynamic_merge.cpp").write_text(merge.get_kernel_source(), encoding="utf-8")
+
+    def run(q, k, v):
+        if any(x.ndim != 2 or x.shape[1] != 128 or x.dtype != torch.bfloat16 or not x.is_contiguous() for x in (q, k, v)):
+            raise ValueError("Expected contiguous BF16 [length,128] Q/K/V")
+        if (
+            q.device != k.device
+            or q.device != v.device
+            or q.device.type != "npu"
+            or q.device.index != device
+            or torch.npu.current_device() != device
+        ):
+            raise ValueError("Q/K/V must be on the NPU used to build this kernel")
+        if k.shape != v.shape:
+            raise ValueError("K and V must have the same shape")
+        nq, nk = q.shape[0], k.shape[0]
+        if (fixed_q is not None and nq != fixed_q) or (fixed_kv is not None and nk != fixed_kv):
+            raise ValueError("Input length differs from the fixed build dimension")
+        allocation = plan(nq, nk, actual)
+        storage_rows = allocation["cores"] * allocation["slots"] * 128
+        parts = torch.empty((storage_rows, 128), dtype=torch.float32, device=q.device)
+        lse = torch.empty((storage_rows,), dtype=torch.float32, device=q.device)
+        output = torch.empty((nq, 128), dtype=torch.float32, device=q.device)
+        partial(q, k, v, parts, lse)
+        merge(q, k, parts, lse, output)
+        return output
+
+    run.partial, run.merge = partial, merge
+    run.work_plan = dict(mode="dynamic_stream", available_aic=actual, merge_rows=64)
+    (output_dir / "work_plan.json").write_text(json.dumps(run.work_plan, indent=2), encoding="utf-8")
+    print("[unified-plan]", json.dumps(run.work_plan), flush=True)
     return run

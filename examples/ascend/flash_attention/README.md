@@ -4,7 +4,8 @@
 > Use `core.build(q_len, kv_len, output_dir)` for the balanced-task FP32 path.
 > `flash_attention_fwd` supports independently changing runtime Q/KV lengths
 > through the optimized DN/NZ kernel, compiled once. `build` specializes lengths
-> for its balanced-task/merge plan; that wrapper remains static.
+> for its static plan. Use `build(None, None, output_dir)` to compile a dynamic
+> balanced partial+merge pair once and reuse it across shapes.
 > Forward tiles are fixed at 128x128 with two pipeline stages; Q tails are
 > supported and KV must be 128-aligned. Cast/manual/LSE paths are retained but
 > have not been revalidated on NPU. The original notes and performance records

@@ -64,6 +64,37 @@ def test_mha_optimized(q_len, kv_len, tmp_path):
             assert relative_max < 0.05
 
 
+def test_mha_dynamic_balanced(tmp_path, monkeypatch):
+    """Reuse exactly two compiled kernels over independently changing lengths."""
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU is required")
+    from core import build
+
+    kernel = build(None, None, tmp_path / "dynamic")
+
+    def no_recompile(*args, **kwargs):
+        raise AssertionError("Dynamic invocation must not compile another kernel")
+
+    monkeypatch.setattr(tilelang, "compile", no_recompile)
+    with torch.no_grad():
+        for qn, kn in ((1, 128), (65, 256), (257, 512), (4096, 128), (4097, 256), (4096, 4096), (1024, 1024)):
+            for seed in (42, 43, 44):
+                torch.manual_seed(seed)
+                q = torch.randn(qn, 128, dtype=torch.bfloat16, device="npu")
+                k = torch.randn(kn, 128, dtype=torch.bfloat16, device="npu")
+                v = torch.randn_like(k)
+                output = kernel(q, k, v)
+                torch.npu.synchronize()
+                expected = ref_program(q, k, v)
+                assert output.shape == expected.shape and output.dtype == torch.float32
+                assert torch.isfinite(output).all()
+                torch.testing.assert_close(output, expected, atol=0.05, rtol=0.05)
+                relative = (output - expected).abs().max().item() / max(expected.abs().max().item(), 1e-30)
+                assert relative < 0.05
+                print(f"[dynamic-reuse] q={qn} kv={kn} seed={seed} relative_max={relative:.6f} passed=True", flush=True)
+
+
 if __name__ == "__main__":
     test_mha(dynamic=False)
     test_mha(dynamic=True)
