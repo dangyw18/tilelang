@@ -2,7 +2,7 @@
 DN/NZ, two-stage pipeline, register-array four-chain softmax and unified scheduling.
 BF16 input, D128, KV128-aligned. Public build uses FP32 automatic scheduling.
 The low-level PR-style cast/manual/LSE paths are retained; device revalidation is pending.
-Lengths are specialized at build time; compile-once dynamic lengths are not supported."""
+flash_attention_fwd supports runtime lengths; build specializes the balanced-task plan."""
 
 import json
 import math
@@ -33,7 +33,12 @@ def flash_attention_fwd(
     return_lse=False,
     partition=None,
 ):
-    plan(q_len, kv_len, 1)
+    # Keep symbolic lengths in the optimized DSL; never evaluate them in Python.
+    # Runtime callers must provide positive lengths and 128-aligned KV.
+    if isinstance(q_len, int) and q_len <= 0:
+        raise ValueError("Q length must be positive")
+    if isinstance(kv_len, int) and (kv_len <= 0 or kv_len % 128):
+        raise ValueError("KV length must be positive and divisible by 128")
     tiling = tiling or FwdTiling()
     # Expand config into compile-time local scalars so the hygienic T.macro
     # definitions below capture plain values, not dataclass attribute reads.
@@ -62,6 +67,8 @@ def flash_attention_fwd(
         NUM_BLOCKS = NUM_M_TILES
         M_TILES_PER_BLOCK = 1
     else:
+        if not isinstance(q_len, int):
+            raise ValueError("Explicit num_blocks requires a static Q length")
         if type(num_blocks) is not int or num_blocks <= 0:
             raise ValueError("num_blocks must be a positive integer")
         if NUM_M_TILES % num_blocks:
@@ -277,6 +284,8 @@ def flash_attention_fwd(
 
     kv_step = kv_manual if manual_schedule else kv_auto
     if partition is not None:
+        if not isinstance(q_len, int) or not isinstance(kv_len, int):
+            raise ValueError("Explicit partition requires static Q/KV lengths")
         if manual_schedule:
             raise ValueError("Partitioned attention currently supports automatic scheduling only")
         if not return_lse or out_dtype != "float32":

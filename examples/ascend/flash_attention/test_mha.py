@@ -7,17 +7,10 @@ import tilelang
 from example_mha import mha, ref_program
 
 
-@pytest.mark.parametrize(
-    "dynamic",
-    [
-        False,
-        pytest.param(True, marks=pytest.mark.xfail(strict=True, raises=TypeError, reason="Optimized core requires concrete Q/KV lengths")),
-    ],
-    ids=["static", "dynamic"],
-)
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
 def test_mha(dynamic):
     D = 128
-    shapes = ((4096, 128), (4097, 128), (4097, 256)) if dynamic else ((4096, 4096),)
+    shapes = ((4096, 128), (4097, 128), (4097, 256), (128, 128), (1024, 1024), (4096, 4096)) if dynamic else ((4096, 4096),)
 
     kernel = tilelang.compile(
         mha(D, None if dynamic else 4096),
