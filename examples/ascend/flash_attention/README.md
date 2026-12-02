@@ -1,5 +1,13 @@
 # FlashAttention (Ascend NPU)
 
+> Draft update: `core.py` now contains the DN/NZ optimized implementation.
+> Use `core.build(q_len, kv_len, output_dir)` for the balanced-task FP32 path.
+> Q/KV lengths must be concrete; compile-once dynamic lengths are unsupported.
+> Forward tiles are fixed at 128x128 with two pipeline stages; Q tails are
+> supported and KV must be 128-aligned. Cast/manual/LSE paths are retained but
+> have not been revalidated on NPU. The original notes and performance records
+> below describe the previous implementation and are historical.
+
 Online-softmax FlashAttention forward and GQA backward kernels. MHA and GQA
 forward share the `flash_attention_fwd` builder in `core.py`. MHA is a special
 case with `q_len == kv_len` and one query tile per core. GQA flattens query groups

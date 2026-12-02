@@ -7,7 +7,14 @@ import tilelang
 from example_mha import mha, ref_program
 
 
-@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+@pytest.mark.parametrize(
+    "dynamic",
+    [
+        False,
+        pytest.param(True, marks=pytest.mark.xfail(strict=True, raises=TypeError, reason="Optimized core requires concrete Q/KV lengths")),
+    ],
+    ids=["static", "dynamic"],
+)
 def test_mha(dynamic):
     D = 128
     shapes = ((4096, 128), (4097, 128), (4097, 256)) if dynamic else ((4096, 4096),)
@@ -44,7 +51,7 @@ def test_mha_optimized(q_len, kv_len, tmp_path):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is required")
-    from optimized_core import build
+    from core import build
 
     kernel = build(q_len, kv_len, tmp_path / f"q{q_len}-kv{kv_len}")
     with torch.no_grad():
