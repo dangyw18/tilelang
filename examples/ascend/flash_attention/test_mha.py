@@ -65,7 +65,7 @@ def test_mha_optimized(q_len, kv_len, tmp_path):
 
 
 def test_mha_dynamic_balanced(tmp_path, monkeypatch):
-    """Reuse exactly two compiled kernels over independently changing lengths."""
+    """Reuse three compiled kernels over independently changing lengths."""
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is required")
@@ -78,7 +78,7 @@ def test_mha_dynamic_balanced(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tilelang, "compile", no_recompile)
     with torch.no_grad():
-        for qn, kn in ((1, 128), (65, 256), (257, 512), (4096, 128), (4097, 256), (4096, 4096), (1024, 1024)):
+        for qn, kn in ((1, 128), (65, 256), (257, 512), (4096, 128), (4097, 256), (4096, 4096), (7168, 7168), (1024, 1024), (4097, 4096)):
             for seed in (42, 43, 44):
                 torch.manual_seed(seed)
                 q = torch.randn(qn, 128, dtype=torch.bfloat16, device="npu")
